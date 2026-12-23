@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -31,23 +32,26 @@ func (u RetryUploader) Upload(ctx context.Context, streamName, streamID string, 
 	if policy.Sleep == nil {
 		policy.Sleep = sleepContext
 	}
-	var lastErr error
-	for attempt := 1; attempt <= policy.MaxAttempts; attempt++ {
+	for attempt := 1; ; attempt++ {
 		result, err := inner.Upload(ctx, streamName, streamID, startedAtJST, files)
+		result.Attempts = attempt
 		if err == nil {
-			result.Attempts = attempt
 			return result, nil
 		}
-		lastErr = err
-		if attempt == policy.MaxAttempts {
-			break
+		// Error, missing IDs or timeout alone cannot prove that nothing
+		// was dispatched. Never repeat a batch with known or unknown effects.
+		var unsent uploadNotDispatchedError
+		var batchFailure fileBatchError
+		if attempt == policy.MaxAttempts || ctx.Err() != nil ||
+			result.FolderID != "" || len(result.FileIDs) != 0 ||
+			errors.As(err, &batchFailure) || !errors.As(err, &unsent) || !unsent.retryable {
+			return result, err
 		}
 		delay := policy.BaseDelay * time.Duration(1<<(attempt-1))
 		if err := policy.Sleep(ctx, delay); err != nil {
-			return UploadResult{}, err
+			return result, err
 		}
 	}
-	return UploadResult{Attempts: policy.MaxAttempts}, lastErr
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
