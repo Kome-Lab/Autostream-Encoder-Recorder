@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"time"
 
@@ -35,6 +36,20 @@ func googleDriveConfigFromArchiveConfig(cfg ArchiveConfig) archive.GoogleDriveCo
 }
 
 func uploadArchiveFiles(ctx context.Context, uploader archive.ArchiveUploader, streamName, streamID string, startedAtJST time.Time, files []archive.File, metadataPath string, metadata *Metadata) (archive.UploadResult, error) {
+	outcome, err := uploadArchiveFilesDetailed(ctx, uploader, streamName, streamID, startedAtJST, files, metadataPath, metadata)
+	if err != nil {
+		return archive.UploadResult{}, err
+	}
+	return outcome.result, nil
+}
+
+type archivePackageUpload struct {
+	data, metadata, result           archive.UploadResult
+	dataSucceeded, metadataSucceeded bool
+}
+
+func uploadArchiveFilesDetailed(ctx context.Context, uploader archive.ArchiveUploader, streamName, streamID string, startedAtJST time.Time, files []archive.File, metadataPath string, metadata *Metadata) (archivePackageUpload, error) {
+	var outcome archivePackageUpload
 	if uploader == nil {
 		uploader = archive.DryRunUploader{}
 	}
@@ -53,26 +68,32 @@ func uploadArchiveFiles(ctx context.Context, uploader archive.ArchiveUploader, s
 		var err error
 		upload, err = uploader.Upload(ctx, streamName, streamID, startedAtJST, dataFiles)
 		if err != nil {
-			return archive.UploadResult{}, err
+			return outcome, err
 		}
+		outcome.data, outcome.dataSucceeded = upload, true
 	}
 	metadata.Upload = upload
 	if err := writeJSON(metadataPath, *metadata); err != nil {
-		return archive.UploadResult{}, err
+		return outcome, err
 	}
 	if info, err := safeRegularFileInfo(metadataFile.LocalPath); err == nil {
 		metadataFile.SizeBytes = info.Size()
 	}
 	metadataUpload, err := uploader.Upload(ctx, streamName, streamID, startedAtJST, []archive.File{metadataFile})
 	if err != nil {
-		return archive.UploadResult{}, err
+		return outcome, err
 	}
-	merged := mergeUploadResults(upload, metadataUpload)
+	outcome.metadata, outcome.metadataSucceeded = metadataUpload, true
+	// Merge mutates the primary map; retain individual copies for diagnostics.
+	primary := upload
+	primary.FileIDs = maps.Clone(upload.FileIDs)
+	merged := mergeUploadResults(primary, metadataUpload)
+	outcome.result = merged
 	metadata.Upload = merged
 	if err := writeJSON(metadataPath, *metadata); err != nil {
-		return archive.UploadResult{}, err
+		return outcome, err
 	}
-	return merged, nil
+	return outcome, nil
 }
 
 func mergeUploadResults(primary, metadata archive.UploadResult) archive.UploadResult {

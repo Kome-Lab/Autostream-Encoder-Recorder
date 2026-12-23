@@ -9,12 +9,14 @@ import (
 )
 
 type Manager struct {
-	ArchiveRoot    string
-	FFmpegBin      string
-	Runner         ffmpeg.Runner
-	Uploader       archive.ArchiveUploader
-	UploaderForJob func(PackageJob) archive.ArchiveUploader
-	Profile        ffmpeg.EncoderProfile
+	retentionEvidence archiveRetentionReader
+	retentionTarget   archiveRetentionLocalTarget
+	ArchiveRoot       string
+	FFmpegBin         string
+	Runner            ffmpeg.Runner
+	Uploader          archive.ArchiveUploader
+	UploaderForJob    func(PackageJob) archive.ArchiveUploader
+	Profile           ffmpeg.EncoderProfile
 }
 
 type StreamJob struct {
@@ -85,9 +87,13 @@ type Metadata struct {
 }
 
 type Result struct {
-	Layout          archive.Layout `json:"layout"`
-	Metadata        Metadata       `json:"metadata"`
-	RemuxDurationMS float64        `json:"remux_duration_ms,omitempty"`
-	ArchiveSource   string         `json:"archive_source,omitempty"`
-	Partial         bool           `json:"partial,omitempty"`
+	// Package-only diagnostics; never part of the HTTP or JSON contract.
+	packageUpload       archivePackageUpload
+	retentionScanErr    error
+	retentionCandidates []archiveRetentionIdentity
+	Layout              archive.Layout `json:"layout"`
+	Metadata            Metadata       `json:"metadata"`
+	RemuxDurationMS     float64        `json:"remux_duration_ms,omitempty"`
+	ArchiveSource       string         `json:"archive_source,omitempty"`
+	Partial             bool           `json:"partial,omitempty"`
 }

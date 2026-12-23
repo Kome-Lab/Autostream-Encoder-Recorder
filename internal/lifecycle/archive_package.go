@@ -191,21 +191,23 @@ func (m Manager) Package(ctx context.Context, job PackageJob) (Result, error) {
 	if uploader == nil {
 		uploader = archive.DryRunUploader{}
 	}
-	upload, err := uploadArchiveFiles(ctx, uploader, job.Name, job.StreamID, startedAt.In(jst), files, layout.FinalMetadata(), &metadata)
+	upload, err := uploadArchiveFilesDetailed(ctx, uploader, job.Name, job.StreamID, startedAt.In(jst), files, layout.FinalMetadata(), &metadata)
+	result := Result{
+		Layout: layout, Metadata: metadata, RemuxDurationMS: remuxDurationMS,
+		ArchiveSource: archiveSource, Partial: archivePartial, packageUpload: upload,
+	}
 	if err != nil {
-		return Result{}, PackageError{Phase: "upload", Err: err}
+		return result, PackageError{Phase: "upload", Err: err}
 	}
-	metadata.Upload = upload
-	if err := cleanupExpiredLocalArchives(m.ArchiveRoot, job.StreamID, job.ArchiveRunID, job.ArchiveConfig.RetentionDays, time.Now().UTC()); err != nil {
-		return Result{}, PackageError{Phase: "retention", Err: err}
+	result.Metadata.Upload = upload.result
+	// Keep the saved result and failed stage independently. Preserve the
+	// original typed error for existing Package callers and their reports.
+	result.retentionCandidates, result.retentionScanErr = readArchiveRetentionCandidates(ctx, m.ArchiveRoot,
+		job.StreamID, job.ArchiveRunID, job.ArchiveConfig.RetentionDays, time.Now().UTC(), m.retentionTarget, m.retentionEvidence)
+	if result.retentionScanErr != nil {
+		return result, PackageError{Phase: "retention", Err: result.retentionScanErr}
 	}
-	return Result{
-		Layout:          layout,
-		Metadata:        metadata,
-		RemuxDurationMS: remuxDurationMS,
-		ArchiveSource:   archiveSource,
-		Partial:         archivePartial,
-	}, nil
+	return result, nil
 }
 
 func archiveLayout(rootDir, streamID, archiveRunID string) (archive.Layout, error) {
