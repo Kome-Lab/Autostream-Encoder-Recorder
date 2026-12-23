@@ -158,7 +158,7 @@ func TestPackageRetentionStageIsolation(t *testing.T) {
 			}
 			manager := Manager{ArchiveRoot: root, FFmpegBin: "ffmpeg", Runner: &ffmpeg.DryRunRunner{}, Uploader: u, retentionTarget: fixed, retentionEvidence: reader}
 			result, err := manager.Package(context.Background(), PackageJob{StreamID: "stream-01", ArchiveRunID: "run-01", Name: "Morning Stream", StartedAt: time.Date(2026, 6, 11, 1, 2, 3, 0, time.UTC), ArchiveConfig: ArchiveConfig{RetentionDays: 1}})
-			if u.dataCalls != 1 || u.metadataCalls != 1 || !result.packageUpload.dataSucceeded || result.packageUpload.data.FileIDs["data"] == "" {
+			if u.dataCalls != 1 || u.metadataCalls != 1 || !result.packageUpload.dataSucceeded || result.packageUpload.data.FileIDs["final.mp4"] == "" {
 				t.Fatalf("wrong upload result or invocation counts: %d/%d", u.dataCalls, u.metadataCalls)
 			}
 			if name == "metadata-failed" {
@@ -166,7 +166,7 @@ func TestPackageRetentionStageIsolation(t *testing.T) {
 					t.Fatal("metadata error or partial result lost")
 				}
 			} else {
-				if !result.packageUpload.metadataSucceeded || result.Metadata.Upload.FileIDs["metadata"] == "" {
+				if !result.packageUpload.metadataSucceeded || result.Metadata.Upload.FileIDs["metadata.json"] == "" {
 					t.Fatal("successful upload was lost")
 				}
 				if name == "post-upload-scan-error" || name == "path-substitution" {
@@ -218,10 +218,14 @@ func (u *retentionFixtureUploader) Upload(_ context.Context, _, _ string, _ time
 		if u.metadataErr != nil {
 			return archive.UploadResult{}, u.metadataErr
 		}
-		return archive.UploadResult{FileIDs: map[string]string{"metadata": "fake-metadata"}}, nil
+		return archive.UploadResult{FolderID: "fixture-folder", FileIDs: map[string]string{"metadata.json": "fake-metadata"}}, nil
 	}
 	u.dataCalls++
-	return archive.UploadResult{FileIDs: map[string]string{"data": "fake-data"}}, nil
+	result := archive.UploadResult{FolderID: "fixture-folder", FileIDs: map[string]string{}}
+	for _, file := range files {
+		result.FileIDs[file.DrivePath] = "fake-data-" + file.DrivePath
+	}
+	return result, nil
 }
 
 func TestSelectArchiveRetentionCandidate(t *testing.T) {

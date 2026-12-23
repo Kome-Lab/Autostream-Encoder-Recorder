@@ -15,7 +15,7 @@ type flakyUploader struct {
 func (u *flakyUploader) Upload(ctx context.Context, streamName, streamID string, startedAtJST time.Time, files []File) (UploadResult, error) {
 	u.calls++
 	if u.calls <= u.failures {
-		return UploadResult{}, errors.New("transient")
+		return UploadResult{}, uploadNotDispatchedError{err: errors.New("transient"), retryable: true}
 	}
 	return UploadResult{DryRun: true, FileIDs: map[string]string{"final.mp4": "ok"}}, nil
 }
