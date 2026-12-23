@@ -169,3 +169,183 @@ jobs:
           path: ${{ runner.temp }}/msr-*.json
           if-no-files-found: error
           retention-days: 14
+
+  md014-archive-named:
+    name: md014-archive-named
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'synchronize' &&
+      github.repository == 'Kome-Lab/Autostream-Encoder-Recorder' &&
+      github.event.pull_request.number == 5 &&
+      github.event.before == '21063b088ccd3ea63b2e613b0686880b68a3ae93' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'codex/v3-cc-r2-20261115' &&
+      github.event.pull_request.base.sha == '8c17e7389ccdb3429f1e59a1a6147b27fe3c3793' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
+      GOFLAGS: '-mod=readonly'
+      GOTELEMETRY: 'off'
+      GOMAXPROCS: '2'
+    steps:
+      - name: Require GitHub-hosted runner before checkout or toolchain acquisition
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify single candidate event and pin prior signed source
+        shell: bash
+        env:
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          signed=21063b088ccd3ea63b2e613b0686880b68a3ae93
+          event_head="$(git rev-parse HEAD)"
+          event_parents="$(git show -s --format=%P HEAD)"
+          changed_paths="$(git diff --name-only "$signed" HEAD)"
+          test "$event_head" = "$EVENT_HEAD"
+          test "$event_parents" = "$signed"
+          test "$changed_paths" = $'.github/workflows/ci.yml\nscripts/ci/iu-source-patches.json'
+          git checkout --detach "$signed"
+          signed_head="$(git rev-parse HEAD)"
+          signed_tree="$(git rev-parse HEAD^{tree})"
+          signed_status="$(git status --porcelain)"
+          test "$signed_head" = "$signed"
+          test "$signed_tree" = d5ede03d479366b6b73bd3373096278d03c199d3
+          test -z "$signed_status"
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.5'
+          check-latest: false
+          cache: false
+      - name: Acquire pinned modules before isolated test
+        shell: bash
+        env:
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          GOMODCACHE: ${{ runner.temp }}/md014-mod
+          GOCACHE: ${{ runner.temp }}/md014-build
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          toolchain="$(go env GOVERSION)"
+          goos="$(go env GOOS)"
+          goarch="$(go env GOARCH)"
+          test "$toolchain" = go1.26.5
+          test "$goos/$goarch" = linux/amd64
+          go version
+          go mod download
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+      - name: Require network-isolated exact archive contrasts
+        shell: bash
+        env:
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+          GOMODCACHE: ${{ runner.temp }}/md014-mod
+          GOCACHE: ${{ runner.temp }}/md014-build
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          expected="$RUNNER_TEMP/md014-archive-expected.txt"
+          result="$RUNNER_TEMP/md014-archive-named.json"
+          cat > "$expected" <<'NAMES'
+          TestMD014RetryPartialNoReplay
+          TestMD014BatchObservations
+          TestMD014BatchObservations/normal
+          TestMD014BatchObservations/second-ack-lost
+          TestMD014BatchObservations/first-ack-lost
+          TestMD014BatchObservations/second-not-dispatched
+          TestMD014BatchObservations/duplicate-response-id
+          TestMD014BatchObservations/missing-response-id
+          TestMD014RejectsCollidingNamesBeforeDispatch
+          TestMD014CancelStopsRemainingFiles
+          TestMD014RetryRequiresProvenUnsent
+          TestMD014RetryRequiresProvenUnsent/empty-unknown
+          TestMD014RetryRequiresProvenUnsent/folder-unknown
+          TestMD014RetryRequiresProvenUnsent/unsent-transient
+          TestMD014RetryRequiresProvenUnsent/unsent-nontransient
+          TestMD014RetryRequiresProvenUnsent/claimed-unsent-with-folder
+          TestMD014RetryRequiresProvenUnsent/claimed-unsent-with-id
+          TestMD014RetryRequiresProvenUnsent/batch-unsent-is-not-whole-effect-proof
+          TestMD014DriveBatchTransport
+          TestMD014DriveBatchTransport/normal
+          TestMD014DriveBatchTransport/second-ack-lost
+          TestMD014DriveBatchTransport/second-unsent
+          TestMD014DriveBatchTransport/wrong-update-id
+          NAMES
+          host_netns="$(readlink /proc/self/ns/net)"
+          test -n "$host_netns"
+          # Privilege is limited to network namespace creation; the test runs as the runner UID.
+          # No fallback to host networking or to a root test process.
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          test "$runner_uid" != 0
+          test "$runner_gid" != 0
+          mkdir -p "$RUNNER_TEMP/md014-home"
+          sudo -n unshare --net -- setpriv --reuid "$runner_uid" --regid "$runner_gid" --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+            -- env -i PATH="$PATH" HOME="$RUNNER_TEMP/md014-home" GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly \
+            GOTELEMETRY=off GOMAXPROCS=2 GOPROXY=off GOSUMDB=off GOMODCACHE="$GOMODCACHE" GOCACHE="$GOCACHE" \
+            host_netns="$host_netns" result="$result" runner_uid="$runner_uid" runner_gid="$runner_gid" bash -euo pipefail -c '
+            actual_uid="$(id -u)"
+            actual_gid="$(id -g)"
+            actual_netns="$(readlink /proc/self/ns/net)"
+            actual_links="$(ip -o link show | cut -d: -f2 | tr -d " ")"
+            routes4="$(ip route show)"
+            routes6="$(ip -6 route show)"
+            test "$actual_uid" = "$runner_uid"
+            test "$actual_uid" != 0
+            test "$actual_gid" = "$runner_gid"
+            test "$actual_gid" != 0
+            test -n "$actual_netns"
+            test "$actual_netns" != "$host_netns"
+            test "$actual_links" = lo
+            test -z "$routes4"
+            test -z "$routes6"
+            status="/proc/$$/status"
+            grep -Eq "^Groups:[[:space:]]*$" "$status"
+            for cap in CapInh CapPrm CapEff CapBnd CapAmb; do
+              grep -Eq "^${cap}:[[:space:]]+0+$" "$status"
+            done
+            grep -Eq "^NoNewPrivs:[[:space:]]+1$" "$status"
+            printf "MD014_NETWORK_NAMESPACE=ISOLATED\n"
+            go test -mod=readonly -p 1 -count=1 -timeout=10m -json ./internal/archive -run "^TestMD014" | tee "$result"
+          '
+          jq -s -e '
+            ([.[] | select(.Action=="skip" or .Action=="fail")] | length)==0 and
+            ([.[] | select(.Action=="pass" and ((.Test // "")==""))] | length)==1 and
+            ([.[] | select(.Action=="run" and .Test)] | length)==23 and
+            ([.[] | select(.Action=="pass" and .Test)] | length)==23
+          ' "$result" >/dev/null
+          while IFS= read -r name; do
+            jq -s -e --arg name "$name" '
+              ([.[] | select(.Action=="run" and .Test==$name)] | length)==1 and
+              ([.[] | select(.Action=="pass" and .Test==$name)] | length)==1
+            ' "$result" >/dev/null
+          done < "$expected"
+          expected_count="$(wc -l < "$expected")"
+          test "$expected_count" = 23
+          git diff --exit-code -- go.mod go.sum
+          printf 'MD014_ARCHIVE_NAMED_PASS 23/23\n'
+      - name: Preserve exact archive named evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: md014-archive-named-${{ github.sha }}
+          path: ${{ runner.temp }}/md014-archive-named.json
+          if-no-files-found: warn
+          retention-days: 14
