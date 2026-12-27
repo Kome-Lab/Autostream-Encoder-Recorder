@@ -105,23 +105,31 @@ func (u GoogleDriveAPIUploader) Upload(ctx context.Context, streamName, streamID
 	if err := u.Config.Validate(); err != nil {
 		return UploadResult{}, err
 	}
+	if err := validateDriveFileSet(files); err != nil {
+		return UploadResult{}, uploadNotDispatchedError{err: err}
+	}
 	svc, err := u.driveService(ctx)
 	if err != nil {
 		return UploadResult{}, err
 	}
+	return u.uploadWithDriveService(ctx, svc, streamName, streamID, startedAtJST, files)
+}
+
+// uploadWithDriveService shares the real folder and per-file dispatch path
+// with synthetic transports; production still uses the existing OAuth service.
+func (u GoogleDriveAPIUploader) uploadWithDriveService(ctx context.Context, svc *drive.Service, streamName, streamID string, startedAtJST time.Time, files []File) (UploadResult, error) {
+	if err := validateDriveFileSet(files); err != nil {
+		return UploadResult{}, uploadNotDispatchedError{err: err}
+	}
 	folderID, err := u.ensureArchiveFolder(ctx, svc, streamName, streamID, startedAtJST)
 	if err != nil {
+		// Any earlier folder creation or OAuth effect may already exist.
+		// Do not treat the empty result as proof of a dispatch-free batch.
 		return UploadResult{}, err
 	}
-	result := UploadResult{DryRun: false, FolderID: folderID, FileIDs: map[string]string{}}
-	for _, file := range files {
-		fileID, err := uploadFile(ctx, svc, folderID, file, u.Config.SharedDrive)
-		if err != nil {
-			return UploadResult{}, err
-		}
-		result.FileIDs[file.DrivePath] = fileID
-	}
-	return result, nil
+	return uploadFilesInFolder(ctx, folderID, files, func(ctx context.Context, file File) (string, error) {
+		return uploadFile(ctx, svc, folderID, file, u.Config.SharedDrive)
+	})
 }
 
 func (u GoogleDriveAPIUploader) driveService(ctx context.Context) (*drive.Service, error) {
@@ -175,6 +183,9 @@ func ensureDriveFolder(ctx context.Context, svc *drive.Service, parentID, name s
 		return "", err
 	}
 	if len(list.Files) > 0 {
+		if list.Files[0].Id == "" {
+			return "", errors.New("archive folder lookup returned no ID")
+		}
 		return list.Files[0].Id, nil
 	}
 	created, err := svc.Files.Create(&drive.File{
@@ -185,32 +196,40 @@ func ensureDriveFolder(ctx context.Context, svc *drive.Service, parentID, name s
 	if err != nil {
 		return "", err
 	}
+	if created.Id == "" {
+		return "", errors.New("archive folder creation response has no ID")
+	}
 	return created.Id, nil
 }
 
 func uploadFile(ctx context.Context, svc *drive.Service, folderID string, file File, sharedDrive bool) (string, error) {
 	info, err := os.Lstat(file.LocalPath)
 	if err != nil {
-		return "", err
+		return "", uploadNotDispatchedError{err: err}
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return "", errors.New("archive upload file must not be a symlink")
+		return "", uploadNotDispatchedError{err: errors.New("archive upload file must not be a symlink")}
 	}
 	if info.IsDir() {
-		return "", errors.New("archive upload file must be a regular file")
+		return "", uploadNotDispatchedError{err: errors.New("archive upload file must be a regular file")}
 	}
 	f, err := os.Open(file.LocalPath)
 	if err != nil {
-		return "", err
+		return "", uploadNotDispatchedError{err: err}
 	}
 	defer f.Close()
 	if err := verifyOpenArchiveFile(f, info); err != nil {
-		return "", err
+		return "", uploadNotDispatchedError{err: err}
 	}
 	name := path.Base(file.DrivePath)
 	if existingID, err := findDriveFile(ctx, svc, folderID, name, sharedDrive); err != nil {
-		return "", err
+		// No file mutation was invoked, but the earlier folder/authentication
+		// effects are independent and do not justify retrying the whole batch.
+		return "", uploadNotDispatchedError{err: err}
 	} else if existingID != "" {
+		if err := ctx.Err(); err != nil {
+			return "", uploadNotDispatchedError{err: err}
+		}
 		updated, err := svc.Files.Update(existingID, &drive.File{Name: name}).
 			SupportsAllDrives(sharedDrive).
 			Media(f, googleapi.ChunkSize(8*1024*1024)).
@@ -220,7 +239,13 @@ func uploadFile(ctx context.Context, svc *drive.Service, folderID string, file F
 		if err != nil {
 			return "", err
 		}
+		if updated.Id != existingID {
+			return "", errors.New("archive update response identity differs from selected file")
+		}
 		return updated.Id, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", uploadNotDispatchedError{err: err}
 	}
 	created, err := svc.Files.Create(&drive.File{Name: name, Parents: []string{folderID}}).
 		SupportsAllDrives(sharedDrive).
@@ -230,6 +255,9 @@ func uploadFile(ctx context.Context, svc *drive.Service, folderID string, file F
 		Do()
 	if err != nil {
 		return "", err
+	}
+	if created.Id == "" {
+		return "", errors.New("archive file creation response has no ID")
 	}
 	return created.Id, nil
 }
@@ -251,6 +279,9 @@ func findDriveFile(ctx context.Context, svc *drive.Service, folderID, name strin
 	}
 	if len(list.Files) == 0 {
 		return "", nil
+	}
+	if list.Files[0].Id == "" {
+		return "", errors.New("archive file lookup returned no ID")
 	}
 	return list.Files[0].Id, nil
 }

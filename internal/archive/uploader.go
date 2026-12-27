@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"path"
+	"strings"
 	"time"
 )
 
@@ -96,4 +98,83 @@ func (m MockUploader) Upload(ctx context.Context, streamName, streamID string, s
 func secretFingerprint(value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return "sha256:" + hex.EncodeToString(sum[:])[:12]
+}
+
+// uploadNotDispatchedError describes only the scope of the call that has not
+// entered mutation. It is not durable evidence and cannot authorize another
+// logical Effect. Retryable is reserved for a transient, proven-unsent batch.
+type uploadNotDispatchedError struct {
+	err       error
+	retryable bool
+}
+
+func (e uploadNotDispatchedError) Error() string { return e.err.Error() }
+func (e uploadNotDispatchedError) Unwrap() error { return e.err }
+
+// fileBatchError records invocation-local knowledge. Earlier acknowledged
+// file IDs are returned in UploadResult; only subsequent uncalled files (and
+// a current file rejected before its mutation call) are known not dispatched.
+// The current file is otherwise UNKNOWN, never proof of absence.
+type fileBatchError struct {
+	err         error
+	unknownPath string
+	unsentPaths []string
+}
+
+func (e fileBatchError) Error() string { return e.err.Error() }
+func (e fileBatchError) Unwrap() error { return e.err }
+
+func validateDriveFileSet(files []File) error {
+	names := make(map[string]bool, len(files))
+	for _, file := range files {
+		name := path.Base(file.DrivePath)
+		if name == "." || name == "/" || name == ".." || strings.TrimSpace(name) == "" || names[name] {
+			return errors.New("archive upload contains an invalid or duplicate drive file name")
+		}
+		names[name] = true
+	}
+	return nil
+}
+
+// uploadFilesInFolder is one sequential batch in the already selected folder.
+// It never resumes or retries an unknown effect and never reuses the result of
+// a different invocation. The caller's folder/Effect identity is not proved
+// durable by this in-memory result.
+func uploadFilesInFolder(ctx context.Context, folderID string, files []File, dispatch func(context.Context, File) (string, error)) (UploadResult, error) {
+	result := UploadResult{FolderID: folderID, FileIDs: map[string]string{}}
+	if err := validateDriveFileSet(files); err != nil {
+		return result, stopFileBatch(files, 0, err, true)
+	}
+	if folderID == "" {
+		return result, stopFileBatch(files, 0, errors.New("archive upload folder ID not established"), true)
+	}
+	seenIDs := make(map[string]bool, len(files))
+	for i, file := range files {
+		if err := ctx.Err(); err != nil {
+			return result, stopFileBatch(files, i, err, true)
+		}
+		fileID, err := dispatch(ctx, file)
+		if err != nil {
+			var notDispatched uploadNotDispatchedError
+			return result, stopFileBatch(files, i, err, errors.As(err, &notDispatched))
+		}
+		if fileID == "" || seenIDs[fileID] {
+			return result, stopFileBatch(files, i, errors.New("archive upload response identity unavailable or conflicting"), false)
+		}
+		seenIDs[fileID] = true
+		result.FileIDs[file.DrivePath] = fileID
+	}
+	return result, nil
+}
+
+func stopFileBatch(files []File, index int, err error, currentUnsent bool) fileBatchError {
+	failure := fileBatchError{err: err}
+	if index < len(files) && !currentUnsent {
+		failure.unknownPath = files[index].DrivePath
+		index++
+	}
+	for _, file := range files[index:] {
+		failure.unsentPaths = append(failure.unsentPaths, file.DrivePath)
+	}
+	return failure
 }
